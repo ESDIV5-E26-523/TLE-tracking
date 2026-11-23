@@ -9,6 +9,7 @@
 #include <chrono>   // Timing the tracking loop
 #include <thread>   // Periodic waiting
 #include <random>   // Simulated orbital corrections
+#include <ctime>
 
 
 #include "SGP4.h" // Include the SGP4 library header
@@ -129,7 +130,7 @@ bool initializeSGP4(const Orbit& orbit, elsetrec& model)
 }
 
 
-// 3. Propagate the orbit using SGP4 to a requested time in minutes
+// 3. Propagate the orbit using SGP4 to x amount of minutes since the epoch of the TLE
 //    relative to the epoch of the orbit
 bool propagate(const elsetrec& model, double minutesSinceEpoch, double r[3], double v[3])
 {
@@ -266,98 +267,93 @@ double currentJulianDate(){
         using namespace std::chrono;
 
     double unixSeconds = duration<double>(
-        system_clock::now().time_since_epoch()
+        system_clock::now().time_since_epoch() // seconds since unix: 1970-01-01 00:00:00 UTC
     ).count();
 
+    // convert seconds since unix epoch to julian date since unix
     return 2440587.5 + unixSeconds / 86400.0;
 }
 
 
 // Continously propagate the orbit and todo: apply corrections
 void trackingTask(const Orbit& original) {
+
     using namespace std::chrono;
 
-    constexpr int TRACK_INTERVAL_MS = 500; // 2Hz
-    constexpr int CORRECTION_INTERVAL_MS = 15000; // 15 seconds
+    constexpr int TRACK_INTERVAL_MS = 500;
 
-    // Persistent corrected orbit and SGP4 model
+    // Keep a copy of the orbital elements for future corrections
     Orbit corrected = original;
+
+    // Initialize the SGP4 model from those orbital elements
     elsetrec model{};
 
-    if (!initializeSGP4(corrected, model)) {
+    if (!initializeSGP4(corrected, model))
+    {
         std::printf("Error initializing SGP4 for tracking.\n");
         return;
     }
 
-
     auto nextUpdate = steady_clock::now();
-    double targetAz = 0.0;
-    double targetEl = 0.0;
 
-    while (true) {
-                auto now = steady_clock::now();
 
-        // Simulate new differential corrections periodically.
-/*         if (now >= nextCorrection)
-        {
-            applyRandomCorrection(corrected, model, rng);
 
-            nextCorrection = now
-                + milliseconds(CORRECTION_INTERVAL_MS);
-        } */
+while (true)
+{
+    // Current UTC time
+    double jd = currentJulianDate();
 
-        // Current time relative to the ORIGINAL TLE epoch.
-        // The reference epoch is kept unchanged by corrections.
-        double jd = currentJulianDate();
-        double minutesSinceEpoch =
-            (jd - corrected.epochJD) * 1440.0;
+    // Important: Time elapsed since the TLE epoch [minutes]
+    double minutesSinceEpoch =
+        (jd - corrected.epochJD) * 1440.0; // julian date now minus julian date of epoch * 1440 to convert days to minutes
 
-        // Propagate the latest corrected orbit.
-        double r[3], v[3];
+    // Propagate the satellite to the CURRENT time
+    double r[3], v[3];
 
-        if (!propagate(model, minutesSinceEpoch, r, v))
-        {
-            std::printf("SGP4 propagation failed\n");
-            break;
-        }
+    if (!propagate(model, minutesSinceEpoch, r, v))
+    {
+        std::printf("SGP4 propagation failed\n");
+        break;
+    }
 
-        // Convert predicted position to azimuth/elevation.
-        lookAngles angles = calculateAzEl(r, jd);
+    // Calculate current predicted azimuth/elevation
+    lookAngles angles = calculateAzEl(r, jd);
 
-        // Update the target angles.
-        targetAz = angles.azimuth;
-        targetEl = angles.elevation;
-
-        // Publish predicted direction for the command generator
+    // Publish updated direction
+    {
         std::lock_guard<std::mutex> lock(pointingMutex);
 
-        pointing.predictedAz = targetAz;
-        pointing.predictedEl = targetEl;
+        pointing.predictedAz = angles.azimuth;
+        pointing.predictedEl = angles.elevation;
         pointing.predictionValid = true;
-
-        // debug
-        std::printf(
-            "t = %.3f min | AZ = %8.3f deg | "
-            "EL = %8.3f deg | Range = %.1f km\n",
-            minutesSinceEpoch,
-            targetAz,
-            targetEl,
-            angles.range
-        );
-
-        // Future: Send calibrated targets to the Pico
-        // when the satellite is above the elevation mask.
-
-        // Wait until the next tracking update.
-        nextUpdate += milliseconds(TRACK_INTERVAL_MS);
-        std::this_thread::sleep_until(nextUpdate);
-
-        // Avoid bursts of catch-up iterations if we fall behind.
-        if (steady_clock::now() > nextUpdate)
-            nextUpdate = steady_clock::now();
-    }
     }
 
+    std::time_t now = std::time(nullptr);
+    std::tm utc{};
+    gmtime_r(&now, &utc);
+
+    char timeString[32];
+    std::strftime(
+        timeString, sizeof(timeString),
+        "%Y-%m-%d %H:%M:%S UTC", &utc
+    );
+
+    std::printf(
+        "%s | AZ = %.3f | EL = %.3f | Range = %.1f km\n",
+        timeString,
+        angles.azimuth,
+        angles.elevation,
+        angles.range
+    );
+
+    nextUpdate += milliseconds(TRACK_INTERVAL_MS);
+    std::this_thread::sleep_until(nextUpdate);
+
+    if (steady_clock::now() > nextUpdate)
+        nextUpdate = steady_clock::now();
+}
+
+}
 
 void runSgp4()
 {
@@ -386,6 +382,12 @@ void runSgp4()
         std::printf("Error parsing TLE.\n");
         return;
     }
+
+    std::printf(
+    "NORAD: %s | TLE epoch: %.8f JD\n",
+    orbit.satnum,
+    orbit.epochJD
+);
 
     // Start continuous tracking using the TLE-derived orbit.
     trackingTask(orbit);
