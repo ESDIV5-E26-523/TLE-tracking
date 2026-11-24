@@ -13,7 +13,7 @@
 namespace {
 constexpr int kNoradId = 25544;  // ISS: replace with satellite's NORAD ID
 constexpr int kUpdateHours = 6;
-constexpr const char* kTleFile = "tle.txt";
+constexpr const char* kTleFile = "TLE.txt";
 
 struct Tle {
     std::string line1;
