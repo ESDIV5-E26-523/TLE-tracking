@@ -20,8 +20,8 @@ extern PointingState pointing;
 extern std::mutex pointingMutex;
 
 // Functions implemented in the existing code files
-void runSgp4();
-void runConscan(int sock, int fd);
+void runSgp4(int noradId);
+// void runConscan(int sock, int fd); kkk
 
 int createUdpSocket(uint16_t port);
 int openSerialPort(const char* port);
