@@ -1,5 +1,5 @@
 
-#include <curl/curl.h>
+#include "tle_updater.hpp"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -11,15 +11,9 @@
 #include <thread>
 
 namespace {
-constexpr int kNoradId = 25544;  // ISS: replace with satellite's NORAD ID
 constexpr int kUpdateHours = 6;
 constexpr const char* kTleFile = "tle.txt";
 
-struct Tle {
-    std::string line1;
-    std::string line2;
-    double epochKey = 0.0; // year * 1000 + fractional day-of-year
-};
 
 size_t receiveData(char* data, size_t size, size_t count, void* user) {
     const size_t n = size * count;
@@ -29,30 +23,38 @@ size_t receiveData(char* data, size_t size, size_t count, void* user) {
     return n;
 }
 
-bool downloadTle(int noradId, std::string& response) {
-    CURL* curl = curl_easy_init();
-    if (!curl) return false;
-    const std::string url =
+bool downloadTle(int noradId, std::string& response)
+{
+    // Construct the CelesTrak URL
+    std::string url =
         "https://celestrak.org/NORAD/elements/gp.php?CATNR=" +
         std::to_string(noradId) + "&FORMAT=2LE";
+
+    // Construct the terminal command
+    std::string command =
+        "curl -fsSL --connect-timeout 10 --max-time 20 '" +
+        url + "'";
+
+    // Execute curl and capture its output
+    FILE* pipe = popen(command.c_str(), "r");
+
+    if (!pipe)
+        return false;
+
     response.clear();
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receiveData);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Student-LEO-TLE-Updater/1.0");
-    // HTTPS peer/host verification remains enabled (libcurl default).
-    const CURLcode status = curl_easy_perform(curl);
-    long httpStatus = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpStatus);
-    if (status != CURLE_OK)
-        std::cerr << "Network error: " << curl_easy_strerror(status) << "\n";
-    else if (httpStatus != 200)
-        std::cerr << "HTTP error: " << httpStatus << "\n";
-    curl_easy_cleanup(curl);
-    return status == CURLE_OK && httpStatus == 200 && !response.empty();
+
+    char buffer[256];
+
+    // Read the downloaded TLE into the response string
+    while (fgets(buffer, sizeof(buffer), pipe))
+    {
+        response += buffer;
+    }
+
+    // Close the process and retrieve its exit status
+    int status = pclose(pipe);
+
+    return status == 0 && !response.empty();
 }
 
 bool readTextFile(const std::string& filename, std::string& text) {
@@ -151,12 +153,12 @@ bool saveTle(const Tle& tle) {
     return true;
 }
 
-bool checkForUpdate() {
-    std::cout << "\nChecking CelesTrak for satellite " << kNoradId << "...\n";
+bool checkForUpdate(int noradId) {
+    std::cout << "\nChecking CelesTrak for satellite " << noradId << "...\n";
     std::string oldText;
     Tle oldTle;
     const bool haveValidLocal =
-        readTextFile(kTleFile, oldText) && parseTle(oldText, kNoradId, oldTle);
+        readTextFile(kTleFile, oldText) && parseTle(oldText, noradId, oldTle);
     if (haveValidLocal)
         std::cout << "Local epoch: " << std::fixed << std::setprecision(8)
                   << oldTle.epochKey << '\n';
@@ -165,8 +167,8 @@ bool checkForUpdate() {
 
     std::string newText;
     Tle newTle;
-    if (!downloadTle(kNoradId, newText) ||
-        !parseTle(newText, kNoradId, newTle)) {
+    if (!downloadTle(noradId, newText) ||
+        !parseTle(newText, noradId, newTle)) {
         std::cerr << "No usable download; existing tle.txt was not changed.\n";
         return haveValidLocal;
     }
@@ -185,23 +187,33 @@ bool checkForUpdate() {
 }
 } // namespace
 
-int main(int argc, char* argv[]) {
-    const bool watch = argc == 2 && std::string(argv[1]) == "--watch";
-    if (argc > 2 || (argc == 2 && !watch)) {
-        std::cerr << "Usage: ./tle_updater [--watch]\n";
-        return 1;
+bool loadLocalTle(int noradId, Tle& result)
+{
+    std::string text;
+
+    // Read the current TLE file
+    if (!readTextFile(kTleFile, text))
+        return false;
+
+    // Validate the TLE and extract its epoch
+    return parseTle(text, noradId, result);
+}
+
+void runTleUpdater(int noradId)
+{
+    while (true)
+    {
+        // Check for a newer TLE immediately
+        checkForUpdate(noradId);
+
+        std::printf(
+            "Next TLE check in %d hours\n",
+            kUpdateHours
+        );
+
+        // Wait without blocking the other threads
+        std::this_thread::sleep_for(
+            std::chrono::hours(kUpdateHours)
+        );
     }
-    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
-        std::cerr << "Failed to initialize libcurl.\n";
-        return 1;
-    }
-    bool ok = false;
-    do {
-        ok = checkForUpdate();
-        if (!watch) break;
-        std::cout << "Next check in " << kUpdateHours << " hours.\n";
-        std::this_thread::sleep_for(std::chrono::hours(kUpdateHours));
-    } while (watch);
-    curl_global_cleanup();
-    return ok ? 0 : 1;
 }
