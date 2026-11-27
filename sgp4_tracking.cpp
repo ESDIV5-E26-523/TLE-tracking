@@ -1,5 +1,5 @@
 
-
+#include "tle_updater.hpp"
 #include "host_state.hpp"
 #include <cstdio>
 #include <cstring>
@@ -274,9 +274,85 @@ double currentJulianDate(){
     return 2440587.5 + unixSeconds / 86400.0;
 }
 
+// Check whether a newer TLE is available and update
+// the active orbital parameters and SGP4 model.
+bool updateOrbit(
+    int noradId,
+    Orbit& corrected,
+    elsetrec& model,
+    double& activeTleEpoch
+)
+{
+    Tle localTle;
+
+    // Read and validate the TLE stored on disk
+    if (!loadLocalTle(noradId, localTle))
+        return false;
+
+    // Only update if the TLE is newer than the
+    // one already used by the SGP4 thread
+    if (localTle.epochKey <= activeTleEpoch)
+        return false;
+
+    // Temporary orbital parameters
+    Orbit candidate{};
+
+    // Extract the orbital parameters using Vallado
+    if (!parseTLE(
+        localTle.line1,
+        localTle.line2,
+        candidate
+    ))
+    {
+        std::printf("New TLE parsing failed\n");
+        return false;
+    }
+
+    // Initialize a temporary SGP4 model
+    elsetrec newModel{};
+
+    if (!initializeSGP4(candidate, newModel))
+    {
+        std::printf("New SGP4 initialization failed\n");
+        return false;
+    }
+
+    // Verify that the new model can actually propagate
+    // to the current time before accepting it
+    double jd = currentJulianDate();
+
+    double minutesSinceEpoch =
+        (jd - candidate.epochJD) * 1440.0;
+
+    double r[3], v[3];
+
+    if (!propagate(newModel, minutesSinceEpoch, r, v))
+    {
+        std::printf("New SGP4 model rejected\n");
+        return false;
+    }
+
+    // Accept the new orbital parameters and model
+    corrected = candidate;
+    model = newModel;
+
+    // Remember which TLE we are now using
+    activeTleEpoch = localTle.epochKey;
+
+    std::printf(
+        "SGP4 updated | NORAD: %s | Epoch: %.8f JD\n",
+        corrected.satnum,
+        corrected.epochJD
+    );
+
+    return true;
+}
+
 
 // Continously propagate the orbit and todo: apply corrections
-void trackingTask(const Orbit& original) {
+
+// OLD
+/* void trackingTask(const Orbit& original) {
 
     using namespace std::chrono;
 
@@ -294,10 +370,8 @@ void trackingTask(const Orbit& original) {
         return;
     }
 
-    auto nextUpdate = steady_clock::now();
-
-
-
+    auto nextUpdate = steady_clock::now(); 
+    
 while (true)
 {
     // Current UTC time
@@ -352,10 +426,155 @@ while (true)
     if (steady_clock::now() > nextUpdate)
         nextUpdate = steady_clock::now();
 }
+    
+    */
 
+
+// NEW
+void trackingTask(int noradId)
+{
+    using namespace std::chrono;
+
+    constexpr int TRACK_INTERVAL_MS = 500;
+    constexpr int TLE_CHECK_INTERVAL_MS = 5000;
+
+    // Active orbital parameters
+    Orbit corrected{};
+
+    // Active initialized SGP4 model
+    elsetrec model{};
+
+    // Epoch identifier of the currently accepted TLE
+    double activeTleEpoch = 0.0;
+
+    // Indicates whether an SGP4 model is available
+    bool modelReady = false;
+
+    auto nextUpdate = steady_clock::now();
+    auto nextTleCheck = steady_clock::now();
+
+    while (true)
+    {
+        bool orbitUpdated = false;
+
+        // -----------------------------------
+        // 1. Check for newer TLE periodically
+        // -----------------------------------
+
+        if (steady_clock::now() >= nextTleCheck)
+        {
+            orbitUpdated = updateOrbit(
+                noradId,
+                corrected,
+                model,
+                activeTleEpoch
+            );
+
+            if (orbitUpdated)
+                modelReady = true;
+
+            nextTleCheck = steady_clock::now()
+                + milliseconds(TLE_CHECK_INTERVAL_MS);
+        }
+
+        // Wait until a valid TLE becomes available
+        if (!modelReady)
+        {
+            std::this_thread::sleep_for(
+                milliseconds(TRACK_INTERVAL_MS)
+            );
+
+            nextUpdate = steady_clock::now();
+            continue;
+        }
+
+        // -----------------------------------
+        // 2. Calculate time since TLE epoch
+        // -----------------------------------
+
+        double jd = currentJulianDate();
+
+        double minutesSinceEpoch =
+            (jd - corrected.epochJD) * 1440.0;
+
+        // -----------------------------------
+        // 3. Propagate active orbit
+        // -----------------------------------
+
+        double r[3], v[3];
+
+        if (propagate(model, minutesSinceEpoch, r, v))
+        {
+            // Calculate predicted satellite direction
+            lookAngles angles = calculateAzEl(r, jd);
+
+            // -----------------------------------
+            // 4. Publish updated pointing state
+            // -----------------------------------
+
+            {
+                std::lock_guard<std::mutex> lock(
+                    pointingMutex
+                );
+
+                // Discard RF correction associated
+                // with the previous orbital model
+                if (orbitUpdated)
+                {
+                    pointing.correctionAz = 0.0;
+                    pointing.correctionEl = 0.0;
+                    pointing.correctionValid = false;
+                }
+
+                pointing.predictedAz = angles.azimuth;
+                pointing.predictedEl = angles.elevation;
+                pointing.predictionValid = true;
+            }
+
+            std::printf(
+                "SGP4 | AZ = %.3f | EL = %.3f"
+                " | Range = %.1f km\n",
+                angles.azimuth,
+                angles.elevation,
+                angles.range
+            );
+        }
+        else
+        {
+            std::printf("SGP4 propagation failed\n");
+
+            std::lock_guard<std::mutex> lock(
+                pointingMutex
+            );
+
+            pointing.predictionValid = false;
+            pointing.correctionValid = false;
+        }
+
+        // -----------------------------------
+        // 5. Wait until next propagation
+        // -----------------------------------
+
+        nextUpdate += milliseconds(TRACK_INTERVAL_MS);
+
+        if (steady_clock::now() > nextUpdate)
+            nextUpdate = steady_clock::now();
+
+        std::this_thread::sleep_until(nextUpdate);
+    }
 }
 
-void runSgp4()
+
+
+
+// NEW
+void runSgp4(int noradId)
+{
+    trackingTask(noradId);
+}
+
+// OLD
+/* void runSgp4()
 {
     // Receive TLE lines from a file
     std::ifstream TLEfile("tle.txt");
@@ -392,7 +611,12 @@ void runSgp4()
     // Start continuous tracking using the TLE-derived orbit.
     trackingTask(orbit);
 
-    return;
+    return; */
+
+
+
+
+
 
 /*     // Initialize the SGP4 propagator
     elsetrec model{};
@@ -462,6 +686,6 @@ void runSgp4()
 
     return 0; */
 
-}
+
 
 
