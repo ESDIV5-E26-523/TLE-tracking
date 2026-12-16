@@ -59,7 +59,7 @@ class avgpowermeas(gr.top_block):
         self.osmosdr_source_0.set_bb_gain(30, 0)
         self.osmosdr_source_0.set_antenna('', 0)
         self.osmosdr_source_0.set_bandwidth(0, 0)
-        self.network_udp_sink_0 = network.udp_sink(gr.sizeof_float, 1, '127.0.0.1', 5005, 0, 4, False)
+        self.network_udp_sink_0 = network.udp_sink(gr.sizeof_float, 1, '127.0.0.1', 5005, 0, 8, False)
         self.freq_xlating_fir_filter_xxx_0 = filter.freq_xlating_fir_filter_ccc(25, firdes.low_pass(1, samp_rate, 5e3, 5e3), 0, samp_rate)
         self.blocks_multiply_const_xx_0 = blocks.multiply_const_ff(one_over_n, 1)
         self.blocks_integrate_xx_0 = blocks.integrate_ff(n, 1)
