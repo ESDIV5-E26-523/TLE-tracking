@@ -149,7 +149,7 @@ blocks:
     alias: ''
     comment: ''
     header: '0'
-    payloadsize: '4'
+    payloadsize: '8'
     port: '5005'
     send_eof: 'False'
     type: float
